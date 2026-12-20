@@ -2874,6 +2874,7 @@
                             ${sel("set", "Question set", ["★", ...sets], "All sets")}
                         </div>
                         <p class="meta" id="tc-cnt"></p>
+                        <label class="meta" style="display:flex;gap:8px;align-items:center;margin-top:10px"><input type="checkbox" id="tc-rev" style="width:auto" ${c.review !== false ? "checked" : ""}> Review wrong typed answers (accept or deny)</label>
                         <h3>Time control</h3>
                         <div class="tc-tabs">${Object.entries(CATS)
                             .map(([k, v]) => `<button class="tc-tab ${c.cat === k ? "on" : ""}" data-cat="${k}"><b>${v.name}</b><small>${v.blurb}</small></button>`)
@@ -2949,6 +2950,10 @@
                                 upd();
                             };
                     });
+                    $("#tc-rev").onchange = (e) => {
+                        c.review = e.target.checked;
+                        saveCfg();
+                    };
                     $("#tc-start").onclick = () => startRun(c);
                 }
 
@@ -2962,6 +2967,7 @@
                     const now = clock();
                     TC.run = {
                         cfg: { ...cfg },
+                        review: cfg.review !== false,
                         f,
                         ctl,
                         startedAt: now,
@@ -3206,6 +3212,7 @@
                         r.added += gained;
                     }
                     r.score += pts;
+                    cur.prevStreak = r.streak;
                     if (full) {
                         r.correct++;
                         r.streak++;
@@ -3218,8 +3225,11 @@
                     if (q.type === "mc") given = (q.options || [])[+cur.given] ?? "";
                     r.res.push({ id: q.id, text: q.text, type: q.type, ok: full, earnedMarks: earned, maxMarks: max, pts, t: +cur.t.toFixed(1), answer: formatAnswerDisplay(q), given: String(given ?? ""), explain: q.explain || "" });
                     // Progress tracking: same record shape as the normal dive, so existing stats / spaced repetition see it.
-                    S.att.push({ q: q.id, subject: q.subject || "", topic: q.topic || "", difficulty: q.difficulty || "medium", ok: full, earnedMarks: earned, maxMarks: max, pts, ts: Date.now(), mode: "crunch" });
+                    cur.att = { q: q.id, subject: q.subject || "", topic: q.topic || "", difficulty: q.difficulty || "medium", ok: full, earnedMarks: earned, maxMarks: max, pts, ts: Date.now(), mode: "crunch" };
+                    S.att.push(cur.att);
                     saveS();
+                    cur.resRec = r.res[r.res.length - 1];
+                    cur.reviewable = r.review && !full && (q.type === "short" || q.type === "fill") && String(cur.given ?? "").trim() !== "";
 
                     cur.result = { full, earned, max, gained };
                     cur.state = "feedback";
@@ -3231,7 +3241,49 @@
                     paintClock(Math.max(0, r.endAt - now));
                     updStats();
                     if (gained) flashGain(gained);
-                    r.adv = setTimeout(() => advance(cur.seq), full ? 250 : 1400);
+                    if (!cur.reviewable) r.adv = setTimeout(() => advance(cur.seq), full ? 250 : 1400);
+                }
+
+                /* Accept a wrong typed answer: converts it to correct exactly once (stats, score, streak, saved attempt, increment). */
+                function accept() {
+                    const r = TC.run;
+                    if (!r || r.ended || !r.cur) return;
+                    const cur = r.cur;
+                    if (!cur.done || !cur.reviewable || cur.accepted || cur.advanced) return;
+                    if (clock() >= r.endAt) return end("time");
+                    cur.accepted = true;
+                    const q = cur.q,
+                        max = Math.max(1, Number(q.marks) || 1),
+                        lim = 25;
+                    const pts = calcMarkPoints(q, cur.t, lim, max, max);
+                    let gained = 0;
+                    if (r.ctl.inc > 0) {
+                        gained = r.ctl.inc;
+                        r.endAt += gained * 1000;
+                        r.added += gained;
+                    }
+                    r.score += pts - cur.resRec.pts;
+                    r.wrong--;
+                    r.correct++;
+                    r.streak = cur.prevStreak + 1;
+                    r.bestStreak = Math.max(r.bestStreak, r.streak);
+                    Object.assign(cur.resRec, { ok: true, earnedMarks: max, pts, accepted: true });
+                    Object.assign(cur.att, { ok: true, earnedMarks: max, pts });
+                    saveS();
+                    cur.result = { full: true, earned: max, max, gained, accepted: true };
+                    paintFeedback();
+                    paintClock(Math.max(0, r.endAt - clock()));
+                    updStats();
+                    if (gained) flashGain(gained);
+                    const card = $("#tc-card");
+                    if (card) {
+                        card.classList.remove("bad");
+                        void card.offsetWidth;
+                        card.classList.add("ok");
+                    }
+                    beep(587.33, 0.1, "triangle", 0.06, 0);
+                    beep(880, 0.14, "triangle", 0.06, 0.08);
+                    r.adv = setTimeout(() => advance(cur.seq), 250);
                 }
 
                 function paintFeedback() {
@@ -3250,14 +3302,20 @@
                         card.classList.add(rs.full ? "ok" : "bad");
                     }
                     $("#tc-fb").innerHTML = rs.full
-                        ? `<p class="good"><b>✓ Correct${rs.gained ? ` · +${rs.gained}s` : ""}</b></p>`
+                        ? `<p class="good"><b>✓ ${rs.accepted ? "Accepted" : "Correct"}${rs.gained ? ` · +${rs.gained}s` : ""}</b></p>`
                         : `<p class="err"><b>${rs.earned > 0 ? `✕ ${rs.earned}/${rs.max} marks` : "✕ Incorrect"}</b></p>
                            <p><small>Answer:</small> <b>${esc(formatAnswerDisplay(q))}</b></p>${q.explain ? `<p class="meta">${esc(q.explain)}</p>` : ""}
-                           <div class="row"><button class="pri" id="tc-next" type="button">Next ›</button></div>`;
+                           <div class="row">${
+                               cur.reviewable
+                                   ? `<button class="pri" id="tc-accept" type="button"><span class="tc-k">A</span>Accept as correct</button><button class="ghost" id="tc-next" type="button"><span class="tc-k">D</span>Deny</button>`
+                                   : `<button class="pri" id="tc-next" type="button">Next ›</button>`
+                           }</div>`;
+                    const ac = $("#tc-accept");
+                    if (ac) ac.onclick = accept;
                     const n = $("#tc-next");
                     if (n) {
                         n.onclick = () => advance(cur.seq);
-                        n.focus({ preventScroll: true });
+                        if (!ac) n.focus({ preventScroll: true });
                     }
                 }
 
@@ -3299,7 +3357,8 @@
                     }
                     if (e.ctrlKey || e.metaKey) return;
                     if (cur.state === "feedback") {
-                        if (e.key === "Enter" || e.key === " " || e.key === "ArrowRight") {
+                        if (e.key.toLowerCase() === "a" && cur.reviewable && !cur.accepted) return accept();
+                        if (e.key.toLowerCase() === "d" || e.key === "Enter" || e.key === " " || e.key === "ArrowRight") {
                             e.preventDefault();
                             advance(cur.seq);
                         }
